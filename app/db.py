@@ -64,6 +64,24 @@ CREATE TABLE IF NOT EXISTS sample_points (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (trial_id, minute)
 );
+
+CREATE TABLE IF NOT EXISTS backfill_plans (
+    plan_id      TEXT PRIMARY KEY,
+    trial_id     TEXT NOT NULL REFERENCES trials(trial_id) ON DELETE CASCADE,
+    window_start TEXT NOT NULL,
+    window_end   TEXT NOT NULL,
+    max_lag      INTEGER NOT NULL CHECK (max_lag BETWEEN 1 AND 30),
+    quota        INTEGER NOT NULL CHECK (quota BETWEEN 0 AND 16),
+    payload_json TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'planned'
+                 CHECK (status IN ('planned', 'committed')),
+    created_at   TEXT NOT NULL,
+    committed_at TEXT,
+    commit_json  TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_backfill_plans_trial
+    ON backfill_plans (trial_id, created_at);
 """
 
 SERIES = ("steam_flow", "moisture")
@@ -247,4 +265,68 @@ class Store:
             "UPDATE trial_summary SET sample_count = ?, correlations_json = ?, "
             "updated_at = ? WHERE trial_id = ?",
             (sample_count, json.dumps(correlations), now, trial_id),
+        )
+
+    # -- backfill plans --------------------------------------------------
+    def insert_backfill_plan(
+        self,
+        conn: sqlite3.Connection,
+        plan_id: str,
+        trial_id: str,
+        window_start: str,
+        window_end: str,
+        max_lag: int,
+        quota: int,
+        payload_json: str,
+        now: str,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO backfill_plans "
+            "(plan_id, trial_id, window_start, window_end, max_lag, quota, "
+            " payload_json, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', ?)",
+            (
+                plan_id,
+                trial_id,
+                window_start,
+                window_end,
+                max_lag,
+                quota,
+                payload_json,
+                now,
+            ),
+        )
+
+    def fetch_backfill_plan(
+        self, conn: sqlite3.Connection, plan_id: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT plan_id, trial_id, window_start, window_end, max_lag, "
+            "quota, payload_json, status, created_at, committed_at, "
+            "commit_json FROM backfill_plans WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+
+    def list_backfill_plans(
+        self, conn: sqlite3.Connection, trial_id: str
+    ) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT plan_id, trial_id, window_start, window_end, max_lag, "
+            "quota, payload_json, status, created_at, committed_at, "
+            "commit_json FROM backfill_plans WHERE trial_id = ? "
+            "ORDER BY created_at, plan_id",
+            (trial_id,),
+        ).fetchall()
+
+    def mark_backfill_plan_committed(
+        self,
+        conn: sqlite3.Connection,
+        plan_id: str,
+        commit_json: str,
+        now: str,
+    ) -> None:
+        conn.execute(
+            "UPDATE backfill_plans SET status = 'committed', "
+            "committed_at = ?, commit_json = ? WHERE plan_id = ?",
+            (now, commit_json, plan_id),
         )
